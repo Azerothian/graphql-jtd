@@ -1,4 +1,4 @@
-import { JtdType } from "@vostro/jtd-types";
+import { JtdType } from "@azerothian/jtd-types";
 import {generateJDTFromSchema} from "../src/index";
 import customSchema from "./utils/custom-schema";
 import demoSchema from "./utils/demo-schema";
@@ -143,4 +143,64 @@ test("jtd schema - test required input", async() => {
   const rootSchema = generateJDTFromSchema(testSchema);
   expect(rootSchema).toBeDefined();
   expect(rootSchema?.definitions?.ChildInput?.properties?.parentId?.nullable).toEqual(false);
+});
+
+const shapes = buildSchema(`
+  interface Node { id: ID! }
+  type User implements Node { id: ID! friends: [User!]! }
+  type Post implements Node { id: ID! }
+  union SearchResult = User | Post
+  enum Level { LOW HIGH }
+  scalar Date
+  type Query {
+    tags: [String]
+    required: [String!]!
+    matrix: [[Int!]]!
+    levels: [Level!]
+    dates: [[Date!]]
+    node(id: ID!): Node
+    search: [SearchResult!]!
+  }
+  type Subscription { postAdded: Post! }
+`);
+
+test("jtd schema - lists keep their item type at every level", () => {
+  const query = generateJDTFromSchema(shapes).optionalProperties.Query;
+  expect(query.optionalProperties?.tags).toEqual({ elements: { type: "string", nullable: true }, nullable: true });
+  expect(query.properties?.required).toEqual({ elements: { type: "string", nullable: false }, nullable: false });
+  expect(JSON.stringify(query.properties?.matrix)).toEqual(
+    `{"elements":{"elements":{"type":"int32","nullable":false},"nullable":true},"nullable":false}`
+  );
+  expect(query.optionalProperties?.levels).toEqual({ elements: { ref: "Level", nullable: false }, nullable: true });
+});
+
+test("jtd schema - interfaces and unions are refs with definitions", () => {
+  const root = generateJDTFromSchema(shapes);
+  const query = root.optionalProperties.Query;
+  expect(query.optionalProperties?.node?.ref).toEqual("Node");
+  expect(query.properties?.search?.elements?.ref).toEqual("SearchResult");
+  expect(JSON.stringify(root.definitions.Node)).toEqual(
+    `{"metadata":{"name":"Node","interface":true,"implementations":["User","Post"]},"properties":{"id":{"type":"string","metadata":{"id":true},"nullable":false}},"optionalProperties":{}}`
+  );
+  expect(JSON.stringify(root.definitions.SearchResult)).toEqual(
+    `{"metadata":{"name":"SearchResult","union":true},"discriminator":"__typename","mapping":{"User":{"ref":"User"},"Post":{"ref":"Post"}}}`
+  );
+});
+
+test("jtd schema - custom scalar resolver gets the named type inside lists", () => {
+  const seen: string[] = [];
+  const root = generateJDTFromSchema(shapes, {
+    customScalarResolver: (name, type) => {
+      seen.push(type.toString());
+      return JtdType.TIMESTAMP;
+    },
+  });
+  expect(seen).toEqual(["Date"]);
+  expect(root.optionalProperties.Query.optionalProperties?.dates?.elements?.elements?.type).toEqual(JtdType.TIMESTAMP);
+});
+
+test("jtd schema - root metadata names subscription", () => {
+  const root = generateJDTFromSchema(shapes);
+  expect(root.metadata).toEqual({ query: "Query", subscription: "Subscription" });
+  expect(root.optionalProperties.Subscription).toBeDefined();
 });

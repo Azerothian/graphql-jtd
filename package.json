@@ -1,6 +1,6 @@
 {
   "name": "@azerothian/graphql-jtd",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "main": "lib/index.js",
   "scripts": {
     "build": "tsc --build",
@@ -9,7 +9,6 @@
     "test": "jest"
   },
   "devDependencies": {
-    "@azerothian/jtd-types": "^3.0.0",
     "@tsconfig/node22": "^22.0.0",
     "@tsconfig/recommended": "^1.0.8",
     "@types/debug": "^4.1.12",
@@ -25,6 +24,7 @@
     "graphql": "^16.10.0"
   },
   "dependencies": {
+    "@azerothian/jtd-types": "^3.0.0",
     "debug": "^4.4.0"
   }
 }

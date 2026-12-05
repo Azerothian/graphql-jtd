@@ -1,11 +1,10 @@
 import {generateJDTMinFromSchema} from "../src/index";
 import demoSchema from "./utils/demo-schema";
 import customSchema from "./utils/custom-schema";
-import { JtdMinType } from "@vostro/jtd-types";
+import { JtdMinType } from "@azerothian/jtd-types";
 
 
 import { buildSchema } from "graphql";
-import exp from "constants";
 
 test("jtd schema - root elements test", () => {
   const rootSchema = generateJDTMinFromSchema(demoSchema);
@@ -146,4 +145,46 @@ test("jtd schema - test required input", async() => {
   const rootSchema = generateJDTMinFromSchema(testSchema);
   expect(rootSchema).toBeDefined();
   expect(rootSchema?.def?.ChildInput?.p?.parentId?.rq).toEqual(true);
+});
+
+const shapes = buildSchema(`
+  interface Node { id: ID! }
+  type User implements Node { id: ID! }
+  union SearchResult = User
+  enum Level { LOW HIGH }
+  type Query {
+    tags: [String]
+    matrix: [[Int!]]!
+    node: Node
+    search: SearchResult
+    level: Level
+  }
+  type Subscription { userAdded: User! }
+`);
+
+test("jtd min schema - lists keep their item type at every level", () => {
+  const query = generateJDTMinFromSchema(shapes).p.Query;
+  expect(JSON.stringify(query.p?.tags)).toEqual(`{"el":{"t":"st"}}`);
+  expect(JSON.stringify(query.p?.matrix)).toEqual(`{"el":{"el":{"t":"i32","rq":true}},"rq":true}`);
+});
+
+test("jtd min schema - interfaces and unions are refs with definitions", () => {
+  const root = generateJDTMinFromSchema(shapes);
+  expect(root.p.Query.p?.node?.ref).toEqual("Node");
+  expect(root.p.Query.p?.search?.ref).toEqual("SearchResult");
+  expect(JSON.stringify(root.def.Node)).toEqual(
+    `{"md":{"n":"Node","if":true,"im":["User"]},"p":{"id":{"t":"st","md":{"id":true},"rq":true}}}`
+  );
+  expect(JSON.stringify(root.def.SearchResult)).toEqual(
+    `{"md":{"n":"SearchResult","un":true},"d":"__typename","mp":{"User":{"ref":"User"}}}`
+  );
+});
+
+test("jtd min schema - enum values are written as em", () => {
+  const root = generateJDTMinFromSchema(shapes);
+  expect(JSON.stringify(root.def.Level)).toEqual(`{"md":{"n":"Level"},"em":["LOW","HIGH"]}`);
+});
+
+test("jtd min schema - root metadata names subscription", () => {
+  expect(generateJDTMinFromSchema(shapes).md).toEqual({ query: "Query", subscription: "Subscription" });
 });

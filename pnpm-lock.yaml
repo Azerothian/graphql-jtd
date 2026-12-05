@@ -8,13 +8,16 @@ importers:
 
   .:
     dependencies:
-      '@tsconfig/node22':
-        specifier: ^22.0.0
-        version: 22.0.0
+      '@azerothian/jtd-types':
+        specifier: ^3.0.0
+        version: 3.0.1
       debug:
         specifier: ^4.4.0
         version: 4.4.0
     devDependencies:
+      '@tsconfig/node22':
+        specifier: ^22.0.0
+        version: 22.0.0
       '@tsconfig/recommended':
         specifier: ^1.0.8
         version: 1.0.8
@@ -30,9 +33,6 @@ importers:
       '@vostro/graphql-types':
         specifier: ^2.0.0
         version: 2.0.0(graphql@16.10.0)
-      '@vostro/jtd-types':
-        specifier: ^1.0.2
-        version: 1.0.2
       graphql:
         specifier: ^16.10.0
         version: 16.10.0
@@ -51,6 +51,9 @@ packages:
   '@ampproject/remapping@2.3.0':
     resolution: {integrity: sha512-30iZtAPgz+LTIYoeivqYo853f02jBYSd5uGnGpkFV0M3xOt9aN73erkgYAmZU43x4VfqcnLxW9Kpg3R5LC4YYw==}
     engines: {node: '>=6.0.0'}
+
+  '@azerothian/jtd-types@3.0.1':
+    resolution: {integrity: sha512-3Pw5cn3v/S77VNwXRyUVBhUdjTZGqWqHdfZ25kbdnS1NMvCb4gbW3iW/f2jfysVGcBwdhW+0Z484d+kXuIDSuA==}
 
   '@babel/code-frame@7.26.2':
     resolution: {integrity: sha512-RJlIHRueQgwWitWgF8OdFYGZX328Ax5BCemNGlqHfplnRT9ESi8JkFlvaVYbS+UubVY6dpv87Fs2u5M29iNFVQ==}
@@ -355,9 +358,6 @@ packages:
     resolution: {integrity: sha512-sh6nJqFlB7T/u1Lq5uFrt8rzpJHmouThCy1Iq8lGhff9XdV2BMonds+eNVn9fkw8MyJuwj06BCwVncTyIa2HhQ==}
     peerDependencies:
       graphql: ^16.3.0
-
-  '@vostro/jtd-types@1.0.2':
-    resolution: {integrity: sha512-RWSgwpIAnceanquFGCzP5oyrUUjEb6QQPxXRUT3cFc1vIdKj+uXRy3LXQrwzFjrX2CMHmjkJNu9lLLycmnPbqg==}
 
   abab@2.0.6:
     resolution: {integrity: sha512-j2afSsaIENvHZN2B8GOpF566vZ5WVk5opAiMTvWgaQT8DkbOqsTfvNAvHoRGU2zzP8cPoqys+xHTRDWW8L+/BA==}
@@ -1398,6 +1398,8 @@ snapshots:
       '@jridgewell/gen-mapping': 0.3.8
       '@jridgewell/trace-mapping': 0.3.25
 
+  '@azerothian/jtd-types@3.0.1': {}
+
   '@babel/code-frame@7.26.2':
     dependencies:
       '@babel/helper-validator-identifier': 7.25.9
@@ -1830,8 +1832,6 @@ snapshots:
   '@vostro/graphql-types@2.0.0(graphql@16.10.0)':
     dependencies:
       graphql: 16.10.0
-
-  '@vostro/jtd-types@1.0.2': {}
 
   abab@2.0.6: {}
 
