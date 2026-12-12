@@ -1,21 +1,28 @@
 import logger from "./utils/logger";
 import {
-  GraphQLFieldConfigArgumentMap,
-  GraphQLInputObjectType,
-  GraphQLInputObjectTypeConfig,
-  GraphQLInterfaceType,
-  GraphQLInterfaceTypeConfig,
-  GraphQLObjectTypeConfig,
-  GraphQLSchema,
-  GraphQLObjectType,
-  GraphQLNonNull,
-  GraphQLNamedType,
-  GraphQLType,
-  GraphQLScalarType,
+  buildImplementationsMap,
+  createLazyCurrentObject,
+  getInterfaceImplementationNames,
+  LazyCurrentObject,
+  ObjectLikeType,
+  partitionTypeMap,
+  partitionTypes,
+} from "./utils/schema";
+import {
+  GraphQLArgument,
   GraphQLEnumType,
+  GraphQLFieldConfigArgumentMap,
+  GraphQLFieldMap,
+  GraphQLInputObjectType,
+  GraphQLInterfaceType,
   GraphQLList,
+  GraphQLNamedType,
+  GraphQLNonNull,
+  GraphQLObjectType,
+  GraphQLScalarType,
+  GraphQLSchema,
+  GraphQLType,
   GraphQLUnionType,
-  getNamedType,
 } from "graphql";
 import { IJtd, IJtdDict, IJtdMetadata, IJtdMin, IJtdMinDict, IJtdMinMetadata, JtdMinType, JtdType } from "@azerothian/jtd-types";
 import { GraphQLSchemaNormalizedConfig } from "graphql/type/schema";
@@ -67,73 +74,141 @@ export interface JtdMinRootDocument {
   p: IJtdMinDict<GraphQLJtdMinMetadata>;
 }
 
-type ObjectLikeType = GraphQLObjectType | GraphQLInputObjectType | GraphQLInterfaceType;
+type CustomScalarResolver = NonNullable<generateJTDOptions["customScalarResolver"]>;
+type ScalarPostProcessor = NonNullable<generateJTDOptions["scalarPostProcessor"]>;
 
-/** Wraps the named type's definition in `elements` for each list level, with `nullable` at every level. */
-function wrap(fieldType: GraphQLType, namedDef: IJtd): IJtd {
-  const required = fieldType instanceof GraphQLNonNull;
-  const type: GraphQLType = required ? (fieldType as GraphQLNonNull<GraphQLType>).ofType : fieldType;
-  const typeDef: IJtd = type instanceof GraphQLList ? { elements: wrap(type.ofType, namedDef) } : { ...namedDef };
-  typeDef.nullable = !required;
-  return typeDef;
+function buildScalarDef(
+  type: GraphQLScalarType,
+  nullable: boolean,
+  name: string,
+  currentObject: JtdCurrentObject | undefined,
+  customScalarResolver: CustomScalarResolver | undefined
+): IJtd {
+  switch (type.name) {
+    case "String":
+      return { type: JtdType.STRING, nullable };
+    case "ID":
+      return { type: JtdType.STRING, metadata: { id: true }, nullable };
+    case "Int":
+      return { type: JtdType.INT32, nullable };
+    case "Boolean":
+      return { type: JtdType.BOOLEAN, nullable };
+    case "Float":
+      return { type: JtdType.FLOAT32, nullable };
+    default: {
+      const customScalarType = customScalarResolver?.(name, type, currentObject!);
+      if (customScalarType) {
+        return { type: customScalarType, nullable };
+      }
+      if (logger.err.enabled) {
+        logger.err(`no scalar type found for ${type.name}`);
+      }
+      return { type: JtdType.UNKNOWN, nullable };
+    }
+  }
 }
 
-function createType(fieldType: GraphQLType, name: string, currentObject: JtdCurrentObject, options?: generateJTDOptions) {
-  const type = getNamedType(fieldType);
-  const typeName = type.toString();
-  let namedDef: IJtd;
-  let isScaler = false;
-  if (type instanceof GraphQLScalarType) {
-    isScaler = true;
-    switch (typeName) {
-      case "Int":
-        namedDef = { type: JtdType.INT32 };
-        break;
-      case "ID":
-        namedDef = { type: JtdType.STRING, metadata: { id: true } };
-        break;
-      case "String":
-        namedDef = { type: JtdType.STRING };
-        break;
-      case "Float":
-        namedDef = { type: JtdType.FLOAT32 };
-        break;
-      case "Boolean":
-        namedDef = { type: JtdType.BOOLEAN };
-        break;
-      default: {
-        const customScalarType = options?.customScalarResolver?.(name, type, currentObject);
-        if (customScalarType) {
-          namedDef = { type: customScalarType };
-        } else {
-          namedDef = { type: JtdType.UNKNOWN };
-          logger.err(`no scalar type found for ${typeName}`);
-        }
-        break;
-      }
+function buildTypeDef(
+  fieldType: GraphQLType,
+  name: string,
+  currentObject: JtdCurrentObject | undefined,
+  customScalarResolver: CustomScalarResolver | undefined
+): IJtd {
+  const required = fieldType instanceof GraphQLNonNull;
+  const nullable = !required;
+  const inner = required ? fieldType.ofType : fieldType;
+  if (inner instanceof GraphQLList) {
+    return {
+      elements: buildTypeDef(inner.ofType, name, currentObject, customScalarResolver),
+      nullable,
+    };
+  }
+  if (inner instanceof GraphQLScalarType) {
+    return buildScalarDef(inner, nullable, name, currentObject, customScalarResolver);
+  }
+  return { ref: inner.name, nullable };
+}
+
+function createTypeWithPostProcessor(
+  fieldType: GraphQLType,
+  name: string,
+  currentObject: JtdCurrentObject,
+  customScalarResolver: CustomScalarResolver | undefined,
+  scalarPostProcessor: ScalarPostProcessor
+): IJtd {
+  const required = fieldType instanceof GraphQLNonNull;
+  const nullable = !required;
+  const inner = required ? fieldType.ofType : fieldType;
+
+  let typeDef: IJtd;
+  let namedType: GraphQLNamedType;
+  let isScalar: boolean;
+
+  if (inner instanceof GraphQLList) {
+    let t: GraphQLType = inner.ofType;
+    while (t instanceof GraphQLNonNull || t instanceof GraphQLList) {
+      t = t.ofType;
+    }
+    namedType = t;
+    isScalar = t instanceof GraphQLScalarType;
+    typeDef = {
+      elements: buildTypeDef(inner.ofType, name, currentObject, customScalarResolver),
+      nullable,
+    };
+  } else if (inner instanceof GraphQLScalarType) {
+    typeDef = buildScalarDef(inner, nullable, name, currentObject, customScalarResolver);
+    namedType = inner;
+    isScalar = true;
+  } else {
+    typeDef = { ref: inner.name, nullable };
+    namedType = inner;
+    isScalar = false;
+  }
+
+  const tmpDef = scalarPostProcessor(typeDef, name, namedType, currentObject, isScalar);
+  return tmpDef || typeDef;
+}
+
+function createArgumentsFromList(
+  args: ReadonlyArray<GraphQLArgument>,
+  currentObject: JtdCurrentObject | undefined,
+  customScalarResolver: CustomScalarResolver | undefined,
+  scalarPostProcessor: ScalarPostProcessor | undefined
+): IJtdDict {
+  const result: IJtdDict = {};
+  if (scalarPostProcessor === undefined) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      result[arg.name] = buildTypeDef(arg.type, arg.name, currentObject, customScalarResolver);
     }
   } else {
-    // object, input object, interface, union or enum
-    namedDef = { ref: type.name };
-  }
-  let typeDef = wrap(fieldType, namedDef);
-  if (options?.scalarPostProcessor) {
-    const tmpDef = options.scalarPostProcessor(typeDef, name, type, currentObject, isScaler);
-    if (tmpDef) {
-      typeDef = tmpDef;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      result[arg.name] = createTypeWithPostProcessor(arg.type, arg.name, currentObject!, customScalarResolver, scalarPostProcessor);
     }
   }
-  return typeDef;
+  return result;
 }
 
 export function createArguments(argMap: GraphQLFieldConfigArgumentMap | undefined, currentObject: JtdCurrentObject, options?: generateJTDOptions): IJtdDict | undefined {
   if (argMap) {
     const keys = Object.keys(argMap);
     if (keys.length > 0) {
-      return keys.reduce((o, k) => {
-        o[k] = createType(argMap[k].type, k, currentObject, options);
-        return o;
-      }, {} as IJtdDict);
+      const customScalarResolver = options?.customScalarResolver;
+      const scalarPostProcessor = options?.scalarPostProcessor;
+      const result: IJtdDict = {};
+      if (scalarPostProcessor === undefined) {
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          result[k] = buildTypeDef(argMap[k].type, k, currentObject, customScalarResolver);
+        }
+      } else {
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          result[k] = createTypeWithPostProcessor(argMap[k].type, k, currentObject, customScalarResolver, scalarPostProcessor);
+        }
+      }
+      return result;
     }
   }
   return undefined;
@@ -141,111 +216,190 @@ export function createArguments(argMap: GraphQLFieldConfigArgumentMap | undefine
 
 /** The object types that implement an interface, in schema order. */
 export function getImplementations(iface: GraphQLInterfaceType, schemaConfig: GraphQLSchemaNormalizedConfig) {
-  return schemaConfig.types
-    .filter((t) => t instanceof GraphQLObjectType && t.getInterfaces().includes(iface))
-    .map((t) => t.name);
+  const result: string[] = [];
+  const types = schemaConfig.types;
+  for (let i = 0; i < types.length; i++) {
+    const t = types[i];
+    if (t instanceof GraphQLObjectType && t.getInterfaces().includes(iface)) {
+      result.push(t.name);
+    }
+  }
+  return result;
 }
 
-function objectMapper(obj: ObjectLikeType, schemaConfig: GraphQLSchemaNormalizedConfig, options?: generateJTDOptions) {
-  const objectConfig = obj.toConfig();
-  const objType = obj[Symbol.toStringTag];
-  const currentObject = {
-    type: objType,
-    data: objectConfig,
-  };
+function objectMapper(
+  obj: ObjectLikeType,
+  isInputObject: boolean,
+  isRoot: boolean,
+  implementations: string[] | undefined,
+  customScalarResolver: CustomScalarResolver | undefined,
+  scalarPostProcessor: ScalarPostProcessor | undefined
+): IJtd<GraphQLJtdMetadata> {
+  const currentObject =
+    customScalarResolver !== undefined || scalarPostProcessor !== undefined
+      ? createLazyCurrentObject(obj)
+      : undefined;
+
   const metadata: GraphQLJtdMetadata = {
-    name: objectConfig.name,
+    name: obj.name,
   };
-  if (obj === schemaConfig.query || obj === schemaConfig.mutation || obj === schemaConfig.subscription) {
+  if (isRoot) {
     metadata.rootElement = true;
   }
-  if (obj instanceof GraphQLInterfaceType) {
+  if (implementations !== undefined) {
     metadata.interface = true;
-    metadata.implementations = getImplementations(obj, schemaConfig);
+    metadata.implementations = implementations;
   }
-  const fields = objectConfig.fields as GraphQLObjectTypeConfig<any, any>["fields"] | GraphQLInputObjectTypeConfig["fields"];
-  return Object.keys(fields).reduce(
-    (o, k) => {
-      const field = (fields as any)[k];
-      const typeDef = createType(field.type, k, currentObject, options);
-      if (!(obj instanceof GraphQLInputObjectType)) {
-        typeDef.arguments = createArguments(field.args, currentObject, options);
-      }
-      if (!typeDef.nullable) {
-        if (!o.properties) {
-          o.properties = {};
+
+  const properties: IJtdDict = {};
+  const optionalProperties: IJtdDict = {};
+
+  if (isInputObject) {
+    const fields = (obj as GraphQLInputObjectType).getFields();
+    const fieldNames = Object.keys(fields);
+    if (scalarPostProcessor === undefined) {
+      for (let i = 0; i < fieldNames.length; i++) {
+        const fieldName = fieldNames[i];
+        const typeDef = buildTypeDef(fields[fieldName].type, fieldName, currentObject, customScalarResolver);
+        if (!typeDef.nullable) {
+          properties[fieldName] = typeDef;
+        } else {
+          optionalProperties[fieldName] = typeDef;
         }
-        o.properties[k] = typeDef;
-      } else {
-        if (!o.optionalProperties) {
-          o.optionalProperties = {};
-        }
-        o.optionalProperties[k] = typeDef;
       }
-      return o;
-    },
-    {
-      metadata,
-      properties: {},
-      optionalProperties: {},
-    } as IJtd<GraphQLJtdMetadata>
-  );
+    } else {
+      for (let i = 0; i < fieldNames.length; i++) {
+        const fieldName = fieldNames[i];
+        const typeDef = createTypeWithPostProcessor(fields[fieldName].type, fieldName, currentObject!, customScalarResolver, scalarPostProcessor);
+        if (!typeDef.nullable) {
+          properties[fieldName] = typeDef;
+        } else {
+          optionalProperties[fieldName] = typeDef;
+        }
+      }
+    }
+  } else {
+    const fields = (obj as GraphQLObjectType | GraphQLInterfaceType).getFields() as GraphQLFieldMap<any, any>;
+    const fieldNames = Object.keys(fields);
+    if (scalarPostProcessor === undefined) {
+      for (let i = 0; i < fieldNames.length; i++) {
+        const fieldName = fieldNames[i];
+        const field = fields[fieldName];
+        const typeDef = buildTypeDef(field.type, fieldName, currentObject, customScalarResolver);
+        if (field.args.length > 0) {
+          typeDef.arguments = createArgumentsFromList(field.args, currentObject, customScalarResolver, undefined);
+        }
+        if (!typeDef.nullable) {
+          properties[fieldName] = typeDef;
+        } else {
+          optionalProperties[fieldName] = typeDef;
+        }
+      }
+    } else {
+      for (let i = 0; i < fieldNames.length; i++) {
+        const fieldName = fieldNames[i];
+        const field = fields[fieldName];
+        const typeDef = createTypeWithPostProcessor(field.type, fieldName, currentObject!, customScalarResolver, scalarPostProcessor);
+        if (field.args.length > 0) {
+          typeDef.arguments = createArgumentsFromList(field.args, currentObject, customScalarResolver, scalarPostProcessor);
+        }
+        if (!typeDef.nullable) {
+          properties[fieldName] = typeDef;
+        } else {
+          optionalProperties[fieldName] = typeDef;
+        }
+      }
+    }
+  }
+
+  return {
+    metadata,
+    properties,
+    optionalProperties,
+  };
 }
 
 function unionMapper(union: GraphQLUnionType): IJtd<GraphQLJtdMetadata> {
+  const mapping: IJtdDict = {};
+  const memberTypes = union.getTypes();
+  for (let i = 0; i < memberTypes.length; i++) {
+    const name = memberTypes[i].name;
+    mapping[name] = { ref: name };
+  }
   return {
     metadata: {
       name: union.name,
       union: true,
     },
     discriminator: "__typename",
-    mapping: union.getTypes().reduce((o, t) => {
-      o[t.name] = { ref: t.name };
-      return o;
-    }, {} as IJtdDict),
+    mapping,
   };
 }
 
-function isUserType<T extends GraphQLNamedType>(ctor: new (...args: any[]) => T) {
-  return (f: GraphQLNamedType): f is T => f instanceof ctor && f.name.indexOf("__") !== 0;
+function enumMapper(enumType: GraphQLEnumType): IJtd<GraphQLJtdMetadata> {
+  const values = enumType.getValues();
+  const names = new Array<string>(values.length);
+  for (let i = 0; i < values.length; i++) {
+    names[i] = values[i].name;
+  }
+  return {
+    metadata: {
+      name: enumType.name,
+    },
+    enum: names,
+  };
 }
 
 /** Maps every input object, object, interface, union and enum, in that order, skipping introspection types. */
 export function createTypes(schemaConfig: GraphQLSchemaNormalizedConfig, options?: generateJTDOptions) {
-  const types = schemaConfig.types;
-  return [
-    ...types.filter(isUserType(GraphQLInputObjectType)).map((i) => objectMapper(i, schemaConfig, options)),
-    ...types.filter(isUserType(GraphQLObjectType)).map((o) => objectMapper(o, schemaConfig, options)),
-    ...types.filter(isUserType(GraphQLInterfaceType)).map((i) => objectMapper(i, schemaConfig, options)),
-    ...types.filter(isUserType(GraphQLUnionType)).map((u) => unionMapper(u)),
-    ...types.filter(isUserType(GraphQLEnumType)).map((enumType) => {
-      return {
-        metadata: {
-          name: enumType.name,
-        },
-        enum: enumType.getValues().map((v) => v.name),
-      } as IJtd<GraphQLJtdMetadata>;
-    }),
-  ];
+  const { inputObjects, objects, interfaces, unions, enums } = partitionTypes(schemaConfig.types);
+  const customScalarResolver = options?.customScalarResolver;
+  const scalarPostProcessor = options?.scalarPostProcessor;
+  const query = schemaConfig.query;
+  const mutation = schemaConfig.mutation;
+  const subscription = schemaConfig.subscription;
+  const implMap = interfaces.length > 0 ? buildImplementationsMap(objects) : undefined;
+
+  const total = inputObjects.length + objects.length + interfaces.length + unions.length + enums.length;
+  const result = new Array<IJtd<GraphQLJtdMetadata>>(total);
+  let idx = 0;
+
+  for (let i = 0; i < inputObjects.length; i++) {
+    result[idx++] = objectMapper(inputObjects[i], true, false, undefined, customScalarResolver, scalarPostProcessor);
+  }
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    const isRoot = obj === query || obj === mutation || obj === subscription;
+    result[idx++] = objectMapper(obj, false, isRoot, undefined, customScalarResolver, scalarPostProcessor);
+  }
+  for (let i = 0; i < interfaces.length; i++) {
+    const iface = interfaces[i];
+    result[idx++] = objectMapper(iface, false, false, implMap!.get(iface) ?? [], customScalarResolver, scalarPostProcessor);
+  }
+  for (let i = 0; i < unions.length; i++) {
+    result[idx++] = unionMapper(unions[i]);
+  }
+  for (let i = 0; i < enums.length; i++) {
+    result[idx++] = enumMapper(enums[i]);
+  }
+
+  return result;
 }
 
 export function generateJTDFromTypes(types: IJtd<GraphQLJtdMetadata>[], metadata: JtdRootMetadata = {}): JtdRootDocument {
-  const definitions = types
-    .filter((t) => !t.metadata?.rootElement)
-    .reduce((o, t) => {
-      if (t.metadata?.name) {
-        o[t.metadata.name] = t;
+  const definitions: IJtdDict<GraphQLJtdMetadata> = {};
+  const optionalProperties: IJtdDict<GraphQLJtdMetadata> = {};
+  for (let i = 0; i < types.length; i++) {
+    const t = types[i];
+    const md = t.metadata;
+    if (md?.name) {
+      if (md.rootElement) {
+        optionalProperties[md.name] = t;
+      } else {
+        definitions[md.name] = t;
       }
-      return o;
-    }, {} as IJtdDict<GraphQLJtdMetadata>);
-  const optionalProperties = types
-    .filter((t) => t.metadata?.rootElement)
-    .reduce((o, t) => {
-      if (t.metadata?.name) {
-        o[t.metadata.name] = t;
-      }
-      return o;
-    }, {} as IJtdDict<GraphQLJtdMetadata>);
+    }
+  }
   return {
     metadata,
     definitions,
@@ -262,19 +416,65 @@ export function getRootMetadata(schemaConfig: GraphQLSchemaNormalizedConfig): Jt
   };
 }
 
-export function generateJDTFromSchema(schema: GraphQLSchema, options?: generateJTDOptions) {
-  const schemaConfig = schema.toConfig();
-  const types = createTypes(schemaConfig, options);
-  return generateJTDFromTypes(types, getRootMetadata(schemaConfig));
+export function generateJDTFromSchema(schema: GraphQLSchema, options?: generateJTDOptions): JtdRootDocument {
+  const query = schema.getQueryType();
+  const mutation = schema.getMutationType();
+  const subscription = schema.getSubscriptionType();
+  const { inputObjects, objects, interfaces, unions, enums } = partitionTypeMap(schema.getTypeMap());
+  const customScalarResolver = options?.customScalarResolver;
+  const scalarPostProcessor = options?.scalarPostProcessor;
+
+  const definitions: IJtdDict<GraphQLJtdMetadata> = {};
+  const optionalProperties: IJtdDict<GraphQLJtdMetadata> = {};
+
+  for (let i = 0; i < inputObjects.length; i++) {
+    const inputObj = inputObjects[i];
+    definitions[inputObj.name] = objectMapper(inputObj, true, false, undefined, customScalarResolver, scalarPostProcessor);
+  }
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    const isRoot = obj === query || obj === mutation || obj === subscription;
+    const mapped = objectMapper(obj, false, isRoot, undefined, customScalarResolver, scalarPostProcessor);
+    if (isRoot) {
+      optionalProperties[obj.name] = mapped;
+    } else {
+      definitions[obj.name] = mapped;
+    }
+  }
+  for (let i = 0; i < interfaces.length; i++) {
+    const iface = interfaces[i];
+    definitions[iface.name] = objectMapper(
+      iface,
+      false,
+      false,
+      getInterfaceImplementationNames(schema, iface),
+      customScalarResolver,
+      scalarPostProcessor
+    );
+  }
+  for (let i = 0; i < unions.length; i++) {
+    const union = unions[i];
+    definitions[union.name] = unionMapper(union);
+  }
+  for (let i = 0; i < enums.length; i++) {
+    const enumType = enums[i];
+    definitions[enumType.name] = enumMapper(enumType);
+  }
+
+  return {
+    metadata: {
+      mutation: mutation?.name,
+      query: query?.name,
+      subscription: subscription?.name,
+    },
+    definitions,
+    optionalProperties,
+  };
 }
 
 export const generateJDTMinFromSchema = gjmfs;
 
-export interface JtdCurrentObject {
-  /** `GraphQLObjectType`, `GraphQLInputObjectType` or `GraphQLInterfaceType`. */
-  type: string;
-  data: GraphQLInputObjectTypeConfig | GraphQLObjectTypeConfig<any, any> | GraphQLInterfaceTypeConfig<any, any>;
-}
+export interface JtdCurrentObject extends LazyCurrentObject {}
 
 /**
  * `fieldType` is the field's named type, with every non-null and list wrapper removed.

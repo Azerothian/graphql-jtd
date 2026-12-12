@@ -1,10 +1,9 @@
-import {generateJDTMinFromSchema} from "../src/index";
+import { generateJDTMinFromSchema, getRootMetadata } from "../src/index";
+import { createArguments, createTypes, generateJTDMinFromTypes } from "../src/min";
 import demoSchema from "./utils/demo-schema";
 import customSchema from "./utils/custom-schema";
 import { JtdMinType } from "@azerothian/jtd-types";
-
-
-import { buildSchema } from "graphql";
+import { buildSchema, GraphQLString } from "graphql";
 
 test("jtd schema - root elements test", () => {
   const rootSchema = generateJDTMinFromSchema(demoSchema);
@@ -187,4 +186,45 @@ test("jtd min schema - enum values are written as em", () => {
 
 test("jtd min schema - root metadata names subscription", () => {
   expect(generateJDTMinFromSchema(shapes).md).toEqual({ query: "Query", subscription: "Subscription" });
+});
+
+test("jtd min schema - createTypes and generateJTDMinFromTypes match generateJDTMinFromSchema", () => {
+  const schemaWithEmptyIface = buildSchema(`
+    interface Node { id: ID! }
+    interface Unimplemented { label: String }
+    type User implements Node { id: ID! }
+    input UserInput { name: String! }
+    union Entity = User
+    enum Status { OPEN CLOSED }
+    type Query { node: Node empty: Unimplemented entity: Entity status: Status }
+    type Mutation { save(input: UserInput!): User }
+  `);
+  const direct = generateJDTMinFromSchema(schemaWithEmptyIface);
+  const cfg = schemaWithEmptyIface.toConfig();
+  const viaTypes = generateJTDMinFromTypes(createTypes(cfg), getRootMetadata(cfg));
+  expect(JSON.stringify(viaTypes)).toEqual(JSON.stringify(direct));
+  expect(direct.def.Unimplemented.md?.im).toEqual([]);
+});
+
+test("jtd min schema - createArguments and scalarPostProcessor on inputs, lists, and args", () => {
+  const queryObj = demoSchema.getQueryType()!;
+  const currentObject = { type: "GraphQLObjectType", data: queryObj.toConfig() };
+  expect(createArguments(undefined, currentObject)).toBeUndefined();
+  expect(createArguments({}, currentObject)).toBeUndefined();
+  expect(createArguments({ a: { type: GraphQLString } }, currentObject)).toEqual({ a: { t: JtdMinType.STRING } });
+
+  const processed = createArguments({ a: { type: GraphQLString } }, currentObject, {
+    scalarPostProcessor: (typeDef) => ({ ...typeDef, md: { n: "arg" } }),
+  });
+  expect(processed?.a.md).toEqual({ n: "arg" });
+
+  const withPostProcessor = generateJDTMinFromSchema(demoSchema, {
+    scalarPostProcessor: (typeDef, name, _type, _curr, isScalar) => {
+      if (isScalar && name === "arg1") {
+        return { ...typeDef, md: { n: "seen" } };
+      }
+      return undefined;
+    },
+  });
+  expect(withPostProcessor.p.Query.p?.queryTest1?.args?.arg1?.md).toEqual({ n: "seen" });
 });

@@ -1,8 +1,15 @@
 import { JtdType } from "@azerothian/jtd-types";
-import {generateJDTFromSchema} from "../src/index";
+import {
+  createArguments,
+  createTypes,
+  generateJDTFromSchema,
+  generateJTDFromTypes,
+  getImplementations,
+  getRootMetadata,
+} from "../src/index";
 import customSchema from "./utils/custom-schema";
 import demoSchema from "./utils/demo-schema";
-import { buildSchema } from "graphql";
+import { buildSchema, GraphQLInterfaceType, GraphQLObjectType, GraphQLString } from "graphql";
 
 
 test("jtd schema - root elements test", () => {
@@ -203,4 +210,91 @@ test("jtd schema - root metadata names subscription", () => {
   const root = generateJDTFromSchema(shapes);
   expect(root.metadata).toEqual({ query: "Query", subscription: "Subscription" });
   expect(root.optionalProperties.Subscription).toBeDefined();
+});
+
+test("jtd schema - createTypes and generateJTDFromTypes match generateJDTFromSchema", () => {
+  const schemaWithEmptyIface = buildSchema(`
+    interface Node { id: ID! }
+    interface Unimplemented { label: String }
+    type User implements Node { id: ID! }
+    type Post implements Node { id: ID! }
+    input UserInput { name: String! }
+    union Entity = User | Post
+    enum Status { OPEN CLOSED }
+    type Query { node: Node empty: Unimplemented entity: Entity status: Status }
+    type Mutation { save(input: UserInput!): User }
+  `);
+  const direct = generateJDTFromSchema(schemaWithEmptyIface);
+  const cfg = schemaWithEmptyIface.toConfig();
+  const viaTypes = generateJTDFromTypes(createTypes(cfg), getRootMetadata(cfg));
+  expect(JSON.stringify(viaTypes)).toEqual(JSON.stringify(direct));
+  expect(direct.definitions.Unimplemented.metadata?.implementations).toEqual([]);
+  const nodeIface = schemaWithEmptyIface.getType("Node") as GraphQLInterfaceType;
+  expect(getImplementations(nodeIface, cfg)).toEqual(["User", "Post"]);
+});
+
+test("jtd schema - createArguments handles empty, undefined, and postProcessor", () => {
+  const queryObj = demoSchema.getQueryType()!;
+  const currentObject = { type: "GraphQLObjectType", data: queryObj.toConfig() };
+  expect(createArguments(undefined, currentObject)).toBeUndefined();
+  expect(createArguments({}, currentObject)).toBeUndefined();
+
+  const argMap = { a: { type: GraphQLString } };
+  expect(createArguments(argMap, currentObject)).toEqual({ a: { type: JtdType.STRING, nullable: true } });
+
+  const processed = createArguments(argMap, currentObject, {
+    scalarPostProcessor: (typeDef, name, _type, _curr, isScalar) => {
+      if (isScalar && name === "a") {
+        return { ...typeDef, metadata: { name: "arg" } };
+      }
+      return undefined;
+    },
+  });
+  expect(processed?.a.metadata).toEqual({ name: "arg" });
+});
+
+test("jtd schema - currentObject.data is lazy and cached per object", () => {
+  const schema = buildSchema(`
+    input ItemInput { a: String! b: Int }
+    type Item { a: String b: [String!]! c(x: Int): Int }
+    type Query { item(input: ItemInput): Item }
+  `);
+  const itemType = schema.getType("Item") as GraphQLObjectType;
+  const spy = jest.spyOn(itemType, "toConfig");
+
+  // Without callbacks or when callbacks don't touch currentObject.data, toConfig is never called.
+  generateJDTFromSchema(schema);
+  generateJDTFromSchema(schema, {
+    scalarPostProcessor: (typeDef) => typeDef,
+  });
+  expect(spy).not.toHaveBeenCalled();
+
+  // When callbacks access currentObject.data across multiple fields, toConfig is called once and cached.
+  const seenConfigs: unknown[] = [];
+  generateJDTFromSchema(schema, {
+    scalarPostProcessor: (typeDef, _name, _type, curr) => {
+      if (curr.type === "GraphQLObjectType" && curr.data.name === "Item") {
+        seenConfigs.push(curr.data);
+      }
+      return undefined;
+    },
+  });
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(seenConfigs.length).toBeGreaterThan(1);
+  expect(seenConfigs.every((c) => c === seenConfigs[0])).toBe(true);
+
+  // Setter overrides cached data cleanly.
+  const replacement = { name: "Replaced", fields: {} } as any;
+  let readAfterSet: unknown;
+  generateJDTFromSchema(schema, {
+    scalarPostProcessor: (typeDef, name, _type, curr) => {
+      if (name === "a" && curr.type === "GraphQLObjectType") {
+        curr.data = replacement;
+        readAfterSet = curr.data;
+      }
+      return typeDef;
+    },
+  });
+  expect(readAfterSet).toBe(replacement);
+  spy.mockRestore();
 });
